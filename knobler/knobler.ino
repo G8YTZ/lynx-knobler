@@ -59,7 +59,7 @@ const int DISCOVERY_MAX_ATTEMPTS         = 3;
 // saved credentials directly and falls back to the existing "WiFi /
 // Connect Error" screen in drawScreen() until it reconnects.
 enum AppState {
-  STATE_NORMAL, STATE_BROWSE, STATE_CONFIRMING,
+  STATE_NORMAL, STATE_BROWSE, STATE_CONFIRMING, STATE_SHUTDOWN_CONFIRM,
   STATE_WIFI_CONNECTING, STATE_WIFI_SETUP, STATE_DISCOVERING
 };
 AppState appState = STATE_NORMAL;
@@ -135,7 +135,7 @@ int   eyeLastDbmRoundedB = -999;
 // Rotating the encoder while viewing the normal screen browses this list
 // directly — no button press needed to enter browse mode, only to confirm
 // a selection. This replaces the earlier button-to-open-menu approach.
-enum PresetType { PRESET_RF, PRESET_STREAM };
+enum PresetType { PRESET_RF, PRESET_STREAM, PRESET_SHUTDOWN };
 struct PresetItem {
   PresetType type;
   String label;
@@ -152,6 +152,14 @@ PresetItem presetItems[MAX_ITEMS];
 int    itemCount      = 0;
 int    menuSelected   = 0;
 long   lastEncoderPos = 0;
+
+// ── Lynx remote shutdown confirmation ──────────────────────────────────────────
+// Preset to "Yes"
+bool shutdownYesSelected = true;
+
+// ── Encoder handling ────────────────────────────────────────────────────
+const int ENCODER_DIVISOR = 4;
+long lastMenuEncoderPos = 0;
 
 // ── Backlight timeout ────────────────────────────────────────────────────
 // Backlight-off after inactivity, not true ESP32 deep sleep — deliberate
@@ -201,6 +209,7 @@ void drawMagicEye(float dbmA, bool activeA, const char* valueTextA,
                    bool split);
 bool runLynxDiscovery();
 void drawDiscovering();
+void drawShutdownConfirm();
 
 // -70/-30 range for the Dial specifically — narrower than the OSD
 // overlay's -70/-30 (lynx_overlay.py's EYE_DBM_MIN/MAX), by request.
@@ -252,7 +261,25 @@ String httpPostJson(const String& path, const String& jsonBody) {
   return payload;
 }
 
+// Helpfer function for Lynx remote shutdown
+bool lynxShutdown() {
+  HTTPClient http;
+  String url = "http://" + String(LYNX_HOST) + ":" + String(LYNX_PORT) + "/api/shutdown";
+  http.begin(url);
+  http.setTimeout(3000);
+  int code = http.POST("");
+  http.end();
+  return (code >= 200 && code < 300);
+}
+
+
 void setup() {
+
+  // If necessary, enable serial console for debugging
+  //Serial.begin(115200);
+  //delay(1000);
+  //Serial.println(); Serial.println("Knobler starting...");
+  
   auto cfg = M5.config();
   M5Dial.begin(cfg, true, false);
   M5Dial.Display.setRotation(0);
@@ -260,9 +287,12 @@ void setup() {
   M5Dial.Display.setTextColor(WHITE, BLACK);
   M5Dial.Display.setTextFont(&fonts::Font2);
   M5Dial.Display.fillScreen(BLACK);
-  M5Dial.Display.drawString("Build v6.1 - Lynx", M5Dial.Display.width()/2, M5Dial.Display.height()/2);
+  M5Dial.Display.drawString("Build v6.2 - Lynx", M5Dial.Display.width()/2, M5Dial.Display.height()/2);
   delay(1500);
+  
   lastEncoderPos = M5Dial.Encoder.read();
+  lastMenuEncoderPos = lastEncoderPos / ENCODER_DIVISOR;
+  
   backlightLastEncoderPos = lastEncoderPos;
   lastInputTime = millis();
 
@@ -339,13 +369,14 @@ void loop() {
   if (appState == STATE_NORMAL) {
     // Any encoder movement browses the combined RF+Stream list directly —
     // no button press needed to enter browse mode.
-    long newPos = M5Dial.Encoder.read();
-    long delta  = newPos - lastEncoderPos;
+    long newPos = M5Dial.Encoder.read() / ENCODER_DIVISOR;
+    long delta  = newPos - lastMenuEncoderPos;
+
     if (delta != 0 && wifiConnected) {
       if (fetchUnifiedPresets()) {
         appState = STATE_BROWSE;
         menuSelected = ((int)delta % itemCount + itemCount) % itemCount;
-        lastEncoderPos = newPos;
+        lastMenuEncoderPos = newPos;
         menuOpenTime = millis();
         drawMenu();
         return;
@@ -390,17 +421,27 @@ void loop() {
   else if (appState == STATE_BROWSE) {
     bool redraw = false;
 
-    long newPos = M5Dial.Encoder.read();
-    long delta  = newPos - lastEncoderPos;
+    long newPos = M5Dial.Encoder.read() / ENCODER_DIVISOR;
+    long delta  = newPos - lastMenuEncoderPos;
     if (delta != 0) {
       menuSelected = (menuSelected + (int)delta + itemCount) % itemCount;
-      lastEncoderPos = newPos;
+      lastMenuEncoderPos = newPos;
       menuOpenTime = millis();
       redraw = true;
     }
 
     // Button press confirms selection
     if (M5Dial.BtnA.wasPressed()) {
+		
+      if (presetItems[menuSelected].type == PRESET_SHUTDOWN) {
+
+        shutdownYesSelected = true;
+        appState = STATE_SHUTDOWN_CONFIRM;
+        menuOpenTime = millis();
+        drawShutdownConfirm();
+        return;
+      }
+		
       confirmingName = presetItems[menuSelected].label;
       confirmingType = presetItems[menuSelected].type;
       selectItem(menuSelected);
@@ -413,6 +454,7 @@ void loop() {
     // Timeout — cancel and return
     if (millis() - menuOpenTime >= MENU_TIMEOUT_MS) {
       appState = STATE_NORMAL;
+      eyeLastMode = "";
       drawScreen();
       return;
     }
@@ -443,6 +485,43 @@ void loop() {
       drawScreen();
     }
   }
+
+  // ── CONFIRMING state ────────────────────────────────────────────────
+  else if (appState == STATE_SHUTDOWN_CONFIRM) {
+  
+      long newPos = M5Dial.Encoder.read() / ENCODER_DIVISOR;
+      long delta  = newPos - lastMenuEncoderPos;
+  
+      if (delta != 0) {
+          shutdownYesSelected = !shutdownYesSelected;
+          lastMenuEncoderPos = newPos;
+          menuOpenTime = millis();
+          drawShutdownConfirm();
+      }
+  
+      if (M5Dial.BtnA.wasPressed()) {
+  
+          if (shutdownYesSelected) {
+              lynxShutdown();
+              appState = STATE_NORMAL;
+              statusValid = false;
+              drawScreen();
+              return;
+          }
+  
+          appState = STATE_NORMAL;
+          eyeLastMode = "";
+          drawScreen();
+          return;
+      }
+  
+      if (millis() - menuOpenTime >= MENU_TIMEOUT_MS) {
+          appState = STATE_NORMAL;
+          eyeLastMode = "";
+          drawScreen();
+          return;
+      }
+  }  
 }
 
 // ── WiFi ─────────────────────────────────────────────────────────────────
@@ -609,6 +688,7 @@ bool runLynxDiscovery() {
 // text-based, and Lynx passes several fields through largely unmodified.
 bool pollLynxStatus() {
   String response = httpGet("/api/status");
+
   if (response.length() == 0) {
     lastError = "No response";
     return false;   // don't flip statusValid here — a single missed poll
@@ -627,7 +707,10 @@ bool pollLynxStatus() {
   // perfectly valid. ESP32 has ample RAM for a few KB here, so this
   // errs well on the generous side rather than trying to trim it to
   // the minimum that happens to work today.
-  DynamicJsonDocument doc(4096);
+  
+  //DynamicJsonDocument doc(4096);
+  // Had to increase the size to avoid "NoMemory"
+  DynamicJsonDocument doc(8192);
   if (deserializeJson(doc, response)) {
     lastError = "JSON error";
     return false;
@@ -787,6 +870,13 @@ bool fetchUnifiedPresets() {
     }
   }
 
+  // Additional menu item to shutdown Lynx
+  if (itemCount < MAX_ITEMS) {
+    presetItems[itemCount].type  = PRESET_SHUTDOWN;
+    presetItems[itemCount].label = "Shutdown Lynx";
+    itemCount++;
+  }
+
   return itemCount > 0;
 }
 
@@ -823,6 +913,7 @@ void drawMenu() {
     int idx = ((menuSelected + i) % itemCount + itemCount) % itemCount;
     int y   = cy + (i * itemH);
     bool isStream = (presetItems[idx].type == PRESET_STREAM);
+    bool isShutdown = (presetItems[idx].type == PRESET_SHUTDOWN);
 
     if (i == 0) {
       // Selected item — white outline box, white text
@@ -832,8 +923,16 @@ void drawMenu() {
       M5Dial.Display.drawString(presetItems[idx].label, cx, y);
       // Small type tag beneath the box — RF (blue) or STREAM (purple)
       M5Dial.Display.setTextFont(&fonts::Font0);
-      M5Dial.Display.setTextColor(isStream ? 0xB388FF : 0x40A0FF, BLACK);
-      M5Dial.Display.drawString(isStream ? "STREAM" : "RF", cx, y + 20);
+      M5Dial.Display.setTextColor(
+        isShutdown ? 0xFF4040 :
+        isStream   ? 0xB388FF :
+                     0x40A0FF,
+        BLACK);
+      M5Dial.Display.drawString(
+        isShutdown ? "SYSTEM" :
+        isStream   ? "STREAM" :
+                     "RF",
+        cx, y + 20);
     } else if (abs(i) == 1) {
       M5Dial.Display.setTextFont(&fonts::Font2);
       M5Dial.Display.setTextColor(0xFFDD00, BLACK);
@@ -1182,4 +1281,32 @@ void drawScreen() {
              statusSymbolRate, statusMer);
   }
   M5Dial.Display.drawString(srMerLine, cx, cy + 60);
+}
+
+// ── Draw Lynx remote shutdown confirmation ──────────────────────────────
+void drawShutdownConfirm() {
+  int cx = M5Dial.Display.width() / 2;
+  int cy = M5Dial.Display.height() / 2;
+
+  M5Dial.Display.fillScreen(BLACK);
+
+  M5Dial.Display.setTextFont(&fonts::Font2);
+  M5Dial.Display.setTextColor(0xFFAA00, BLACK);
+  M5Dial.Display.drawString("Shutdown Lynx?", cx, cy - 40);
+
+  M5Dial.Display.setTextFont(&fonts::Font4);
+
+  if (shutdownYesSelected) {
+    M5Dial.Display.setTextColor(WHITE, BLACK);
+    M5Dial.Display.drawString("> YES <", cx, cy);
+
+    M5Dial.Display.setTextColor(0x666666, BLACK);
+    M5Dial.Display.drawString("NO", cx, cy + 40);
+  } else {
+    M5Dial.Display.setTextColor(0x666666, BLACK);
+    M5Dial.Display.drawString("YES", cx, cy);
+
+    M5Dial.Display.setTextColor(WHITE, BLACK);
+    M5Dial.Display.drawString("> NO <", cx, cy + 40);
+  }
 }
